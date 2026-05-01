@@ -1,1 +1,487 @@
 
+with
+retailer_status_monthly as(
+select
+    retailer_id 
+    ,month
+    ,status
+    ,status_last
+FROM (
+    select 
+        month 
+        ,retailer_id 
+        ,case when p_new >0 then 'New'
+        when p0 = 0 and p_1 > 0 then 'Churned'
+        when p0 = 0 and p_1 = 0 and p_new = 0 and test > 0 then 'Churned'
+        when p0 > 0 and p_1 >0 then 'Retained'
+        when p_new = 0 and p0 > 0 and  (p_1 = 0 or p_1 is null) then 'Reactivated'
+        else 'Error' end as status  
+        
+        ,case when p_new_n >0 then 'New Last'
+        when p_new = 0 and p0_n > 0 and  (p_1_n = 0 or p_1_n is null) then 'Reactivated Last'
+        when p0_n > 0 and p_1_n >0 then 'Retained Last'
+        when p0 = 0 and p_1 > 0 then 'Churned'
+        when p0 = 0 and p_1 = 0 and p_new = 0 and test > 0 then 'Churned'
+        when p0 = 1 and p_1 = 0 and p_new = 0 and test > 0 then 'Churned'
+        when p_new = 1 and p0 = 1 then 'Not Active'
+        else 'Error' end as status_last
+        ,p_new
+        ,p0
+        ,p_1
+        ,test
+        ,p_new_n
+        ,p0_n
+        ,p_1_n
+    from
+        (
+            select 
+                b.month 
+                ,retailer_id 
+                ,count(*) filter(where a.first_order_month = b.month) as p_new
+                ,count(*) filter(where a.month = b.month) as p0
+                ,count(*) filter(where a.month + interval '1' month = b.month) as p_1
+                ,count(*) filter(where a.month < b.month) as test
+                ,count(*) filter(where a.first_order_month+interval '1' month = b.month) as p_new_n
+                ,count(*) filter(where a.month  + interval '1' month = b.month) as p0_n
+                ,count(*) filter(where a.month + interval '2' month = b.month) as p_1_n
+            from
+                (
+                    select 
+                        distinct a.retailer_id 
+                        ,date_trunc('month',first_order_date) as first_order_month
+                        ,date(date_trunc('month',b.created_at)) as month 
+                    from
+                        (
+                            select 
+                                o.retailer_id 
+                                ,min(date(o.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Cairo')) as first_order_date
+                            from
+                            orders o
+                            join plan_subscriptions ps on ps.order_id = o.id
+                                and (flags->'enterprise_order') is null
+                                and ps.status !=4   
+                            group by 1
+                        )a
+                    join 
+                        (
+                        select
+                            o.retailer_id ,
+                            date(o.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Cairo') as created_at
+                        from
+                        orders o
+                        join plan_subscriptions ps on ps.order_id = o.id
+                            and ps.status !=4   
+                        )b 
+                        on b.retailer_id = a.retailer_id
+                )a
+            join 
+                (
+                    select 
+                        distinct date(date_trunc('month',created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Cairo')) as month
+                    from
+                    plan_subscriptions
+                    where date(created_at)>= current_date - interval '3' month
+                )b 
+            on ((extract('year' from age(b.month,a.month)) * 12) + extract('month' from age(b.month,a.month)) + (extract('day' from age(b.month,a.month))/30)) >= 0
+            group by 1,2
+        )a
+)a
+   WHERE (month = DATE(date_trunc('month',current_date)- interval '1' month)) OR (month = DATE(date_trunc('month',current_date)) AND status = 'New')
+)
+
+,reopened as
+    (
+        select
+        distinct a.retailer_id
+        from
+        retailer_payment_method_changes a
+        left join   
+            (
+                select
+                o.retailer_id
+                ,min(date(o.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Cairo')) as first_order
+                from
+                orders o
+                join plan_subscriptions ps on o.id = ps.order_id and ps.status != 4 and (flags->'enterprise_order') is null
+                join retailers r on r.id = o.retailer_id and retailer_type != 20 and is_test = false 
+                group by 1
+            )b on a.retailer_id = b.retailer_id
+        where payment_method = 'Instalments'
+        and  is_active = true and first_order < date(created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Cairo')
+        and DATE(created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Cairo') >= current_date -interval '60 days'
+    )
+,arrears as 
+    (
+    SELECT 
+        retailer_id
+        ,100.00 * SUM(p0_5) / SUM(amount) as p0_5 
+        ,100.00 * SUM(p0_5) filter(where rn <= 6) / sum(amount)filter(where rn <= 6) as p0_5_l6
+        ,100.00 * SUM(p0_10) /sum(amount) as p0_10 
+        ,100.00 * SUM(p0_10) filter(where rn <= 6) / sum(amount)filter(where rn <= 6) as p0_10_l6
+        ,100.00 * SUM(p0_30) /sum(amount) as p0_30 
+        ,100.00 * SUM(p0_30) filter(where rn <= 6) / sum(amount)filter(where rn <= 6) as p0_30_l6
+        
+    FROM(
+        select
+        retailer_id
+        ,date_trunc('month',start_date) as start_date
+        ,count(*) as Total_Payments
+        ,sum(amount) as amount
+        ,sum(coalesce(p_pia,0)) as p_pia
+        ,sum(p0_5)  as p0_5
+        ,sum(p0_10) as p0_10
+        ,sum(p0_30) as p0_30
+        ,sum(rem) as rem
+        ,row_number()over(PARTITION BY retailer_id order by date_trunc('month',start_date) desc) as rn
+        from
+            (
+                select
+                date(psi.start_date) as start_date
+                ,case when date(psi.actual_settlement_date) is not null then date(psi.actual_settlement_date) - date(psi.start_date) 
+                 else date(current_date) - date(psi.start_date) end as late
+                ,date(psi.start_date) as plan_subscription_instalment_start_Date
+                ,psi.retailer_id
+                ,psi.id
+                ,psi.amount
+                ,psi.amount - paid_amount as rem
+                ,sum(coalesce(b.amount,0) * -1) filter(Where date(b.created_at) < date(start_date)) as p_pia
+                ,sum(coalesce(b.amount,0) * -1) filter(Where date(b.created_at) <= date(start_date) + interval '4' day) as p0_5
+                ,sum(coalesce(b.amount,0) * -1) filter(Where date(b.created_at) <= date(start_date) + interval '9' day) as p0_10
+                ,sum(coalesce(b.amount,0) * -1) filter(Where date(b.created_at) <= date(start_date) + interval '29' day) as p0_30
+                from
+                plan_subscription_instalments psi
+                join retailers r on r.id = psi.retailer_id and retailer_type != 20 -- and r.id = 52759
+                and order_id not in (select id from orders where (flags->'enterprise_order') is not null)
+                and psi.status in (3,4)
+                left join installment_balances ib on ib.plan_subscription_instalment_id = psi.id
+                left join balances b on b.id = ib.balance_id and b.status = 3
+                group by 1,2,3,4,5,6,7
+            )a
+        group by 1,2
+        order by 1,2
+    )a
+    group by 1
+    )
+,final_retailer_branches as(
+    with
+    final_branch as(
+        select distinct on (rb.retailer_id)
+            rb.retailer_id
+            ,rb.id
+            ,rb.sales_grouping_id
+            ,retailer_type
+            ,rb.collector_id
+            ,coalesce(c.id, r.city_id) as city_id
+        from retailers r
+        join retailer_branches rb on r.id = rb.retailer_id
+        left join orders o on rb.id = o.retailer_branch_id
+            and o.status = 7
+            and retailer_type != 20
+            and r.is_test = false
+        left join areas a on a.id = rb.area_id
+        left join cities c on c.id = a.city_id
+        order by
+            rb.retailer_id,
+            (o.created_at IS NULL),
+            o.created_at DESC, 
+            rb.id ASC       
+        )
+    select
+        *
+        ,CASE WHEN collector_id is null then 1 else 0 end as sales_flag
+    from(
+        select
+            rb.retailer_id  
+            ,c.name as city
+            ,max(collector_id) as collector_id
+            ,max(case
+                    when city_id in (1,11,16) and sg.name similar to '%horeca%|%Horeca%' and retailer_type in (2,3,4,5,6,7,16,28,29,30,31,32,33,34,35,36,37,38,39,40,41,44,47) then sg.name
+                    else sg.name 
+                end) as sales_area
+            ,max(case
+                    when city_id in (1,11,16) and sg.name similar to '%horeca%|%Horeca%' and retailer_type in (2,3,4,5,6,7,16,28,29,30,31,32,33,34,35,36,37,38,39,40,41,44,47) then sg.id
+                    else sg.id 
+                end) as sales_grouping_id
+            ,max(case
+                    when city_id in (1,11,16) and sg.name similar to '%horeca%|%Horeca%' and retailer_type in (2,3,4,5,6,7,16,28,29,30,31,32,33,34,35,36,37,38,39,40,41,44,47) then sg.salesman_id
+                    else sg.salesman_id 
+                end) as salesman_id
+            ,max(case
+                    when city_id in (1,11,16) and sg.name similar to '%horeca%|%Horeca%' and retailer_type in (2,3,4,5,6,7,16,28,29,30,31,32,33,34,35,36,37,38,39,40,41,44,47) then au.name
+                    else au.name 
+                end) as rep_name
+        from final_branch rb
+        left join retailer_branch_sales_groupings rbsg on rbsg.retailer_branch_id = rb.id
+        left join sales_groupings sg on sg.id = rbsg.sales_grouping_id and sg.is_published = True
+            AND sg.id NOT IN (Select t.taggable_id FROM taggings t WHERE t.taggable_type = 'CoreEngine::SalesGrouping' AND tag_id IN (72) GROUP BY 1)
+        left join admin_users au on au.id = sg.salesman_id
+        join cities c on c.id = rb.city_id
+        group by 1,2
+        )a
+    WHERE  retailer_id in (SELECT retailer_id FROM plan_subscriptions WHERE status !=4 group by 1)
+)
+, share_rate as(
+    
+    SELECT
+        o.retailer_id
+        ,installments_limit as current_limit
+        ,'Instalments' = ANY (allowed_payment_methods) AS installment_flag
+        ,sum(total_initial_gross) filter(where o.status = 7 ) as Total_GMV_Delivered
+        ,sum(total_initial_gross) filter(where o.status = 7 and ps.order_id IS NOT NULL) as Total_inst_GMV_Delivered
+        ,sum(total_initial_gross) filter(where o.status = 7 and ps.order_id IS NOT NULL) / sum(total_initial_gross) filter(where o.status = 7 ) as inst_share
+    
+    from orders o
+    left join plan_subscriptions ps on o.id = ps.order_id and ps.status != 4 and (flags->'enterprise_order') is null
+    join retailers r on r.id = o.retailer_id and retailer_type != 20 and is_test = false  
+    JOIN (
+    select distinct ps.retailer_id 
+    from orders o
+    join plan_subscriptions ps on o.id = ps.order_id and ps.status != 4 and (flags->'enterprise_order') is null
+    join retailers r on r.id = o.retailer_id and retailer_type != 20 and is_test = false 
+    )a on a.retailer_id = r.id
+    
+    GROUP BY 1,2,3
+)
+
+-- , activated_limit as(
+
+-- SELECT
+--     retailer_id
+--     ,form_creation
+--     ,credit_amount_at_min_event as credit_amount
+--     ,event_time
+
+-- FROM(
+-- SELECT 
+--     ifr.retailer_id 
+--     ,date(ifr.created_at)as form_creation
+--     ,MAX(credit_amount) as credit_limit
+--     ,MIN_BY(ru.credit_amount, DATE(ru.event_time)) AS credit_amount_at_min_event
+--     ,MIN(DATE(event_time)) as event_time
+--     -- ,MIN_BY(ru.credit_amount,ru.event_time) as Approved_limit
+-- FROM installment_form_requests ifr
+-- LEFT JOIN timescale.production.retailer_installment_usage ru
+-- ON ifr.retailer_id = ru.retailer_id and date(ru.event_time) >= date(ifr.created_at)
+-- LEFT JOIN (
+--     SELECT 
+--         retailer_id,
+--         MIN(event_time) as min_time
+--     FROM timescale.production.retailer_installment_usage
+--     GROUP BY retailer_id
+-- ) min_event
+--     ON ru.retailer_id = min_event.retailer_id
+--     AND ru.event_time = min_event.min_time
+-- WHERE ifr.type = 'CoreEngine::InstallmentEnrollmentRequestForm' and ifr.status = 5 -- and ifr.retailer_id  =25692
+-- GROUP BY 1,2
+-- )a
+-- )
+,channel as (
+
+SELECT 
+    a.retailer_id 
+    ,form_creation
+    ,min_order
+    ,MIN(first_task_at) as first_task_at
+
+FROM(
+SELECT 
+    ifr.retailer_id
+    ,date(MIN(ifr.created_at)AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Cairo') as form_creation
+    ,date(min(o.created_at) AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Cairo') as min_order
+
+FROM installment_form_requests ifr 
+JOIN retailers r on r.id = ifr.retailer_id and r.id !=20 and is_test = false
+and ifr.status = 5 and ifr.type = 'CoreEngine::InstallmentEnrollmentRequestForm'
+JOIN orders o on o.retailer_id = r.id and o.status = 7
+JOIN plan_subscriptions ps on ps.order_id = o.id and ps.status !=4
+group by 1
+)a
+
+JOIN(
+    
+    select  
+        cae.retailer_id as retailer_id
+        ,date(caet.checked_in_at AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Cairo') as first_task_at
+        from crm_activity_event_tasks caet
+        join  public.crm_activity_events cae
+            on caet.activity_event_id = cae.id
+            and date(caet.checked_in_at) >= '2023-01-01'
+            -- and date(caet.updated_at) >= '2024-01-01'
+            and caet.task_type = 2
+            and caet.checked_in = True
+        join admin_users au 
+            on au.id = caet.assignee_id
+    
+)b on a.retailer_id = b.retailer_id  and (date(first_task_at) between date(form_creation)-interval '2 days' and date(form_creation)
+                                        OR date(first_task_at) between date(min_order)-interval '2 days' and date(min_order))
+    GROUP By 1,2,3
+)
+
+, collection_days as (
+
+        SELECT 
+            retailer_id
+            ,avg(avg_collection_days) as avg_collection_days
+            ,avg(avg_collection_days_weighted) as avg_collection_days_weighted
+            ,avg(avg_collection_days)filter(where rn <= 6) as avg_collection_days_l6a
+            -- ,avg(avg_collection_days_l6)as avg_collection_days_l6
+        FROM (
+        select 
+            psi.retailer_id
+            ,date(date_trunc('month',psi.start_date)) as start_date
+            ,avg(date(coalesce(psi.actual_settlement_date,current_date)) - date(psi.start_date)) filter(where psi.status not in (1,5)) as avg_collection_days
+            ,sum((date(coalesce(psi.actual_settlement_date,current_date)) - date(psi.start_date)) * nullif(psi.amount,0)) filter(where psi.status not in (1,5)) / sum(psi.amount) filter(where psi.status not in (1,5)) as avg_collection_days_weighted
+            ,sum(date(coalesce(psi.actual_settlement_date,current_date)) - date(psi.start_date)) filter(where psi.status not in (1,5)) as sum_collection_days
+            ,count(date(coalesce(psi.actual_settlement_date,current_date)) - date(psi.start_date)) filter(where psi.status not in (1,5)) as count_collection_days
+            ,avg(date(coalesce(psi.actual_settlement_date,current_date)) - date(psi.start_date)) filter(where psi.status not in (1,5) and  date(psi.start_date) >= date(current_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Cairo') - INTERVAL '6 months') as avg_collection_days_l6
+            ,row_number()over(PARTITION by psi.retailer_id order by date(date_trunc('month',psi.start_date)) desc) as rn
+        from plan_subscription_instalments psi
+        join plan_subscriptions ps on ps.id = psi.plan_subscription_id and ps.status != 4  and date(psi.start_date) <= date(current_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Cairo') 
+        JOIN retailers r on r.id = psi.retailer_id and r.is_test =false and r.id != 20  --and r.id= 6743
+
+        group by 1,2
+        )a
+        group by 1
+    
+)
+,debts as (
+
+   SElECT 
+   psi.retailer_id
+    ,sum(cast(amount - coalesce(paid_amount,0) as int)) as total_debts
+    ,sum(cast(amount - coalesce(paid_amount ,0)as int)) filter(where status in (2,4)) as total_Active_Late_Debts
+    ,current_Date - min(date(start_date AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Cairo')) as late_by
+    from
+    plan_subscription_instalments psi
+    join retailers r on psi.retailer_id = r.id and retailer_type != 20 and is_test = false
+    and psi.status in (1,2,4)
+    and psi.order_id not in (select id from orders where (flags->'enterprise_order') is not null)
+    GROUP BY 1 
+)
+SELECT 
+    *
+
+FROM(
+SELECT 
+    a.*
+      ,CASE WHEN legal_flag_a = 1 then 'Legal'
+         WHEN late_by >= 45 then 'Collection Team'   
+         WHEN (retailer_status = 'Retained' OR (retailer_status = 'Reactivated' and final_score between 0 and 50)) and city IN('القاهرة','الإسكندرية','الجيزه') then 'Tele-Sales'
+         WHEN (retailer_status = 'Retained' OR (retailer_status = 'Reactivated' and final_score between 0 and 50)) and city NOT IN('القاهرة','الإسكندرية','الجيزه') then 'Sales'
+         WHEN retailer_status IN('New','Churned','Reactivated','reopened') and LOWER(sales_area) NOT LIKE '%horeca%' then 'Sales'
+         WHEN retailer_status IN('New','Churned','Reactivated','reopened') and LOWER(sales_area) LIKE '%horeca%' then 'Horeca'
+         WHEN retailer_status IN('New','Churned','Reactivated','reopened') then 'Sales'
+         ELSE 'error'
+    END AS assigned_team
+FROM(
+SELECT
+     retailer_id
+    ,current_limit
+    ,installment_flag
+    ,late_by
+    -- ,legal_flag
+    ,legal_flag_a
+    ,collection_flag
+    ,total_debts
+    ,total_Active_Late_Debts
+    ,city
+    ,sales_area
+    ,sales_flag
+    ,retailer_status
+    ,aq_channel
+    ,Total_GMV_Delivered
+    ,Total_inst_GMV_Delivered
+    ,inst_share
+    ,p0_5
+    ,p0_10
+    ,p0_30
+    ,avg_collection_days
+    ,avg_collection_days_l6a
+    -- ,avg_collection_days_l6
+    ,p0_5_score
+    ,p0_10_score
+    ,p0_30_score
+    ,gmv_tier
+    ,gmv_score
+    ,collection_tier
+    ,collection_score
+    ,p0_5_score + p0_10_score + p0_30_score + gmv_score + collection_score AS final_score
+    ,p0_5_l6
+    ,p0_10_l6
+    ,p0_30_l6
+     FROM(
+
+SELECT
+        a.*
+        ,CASE WHEN total_Active_Late_Debts > 6000 and late_by > 90 THEN 1 ELSE 0 END AS legal_flag_a
+        ,CASE WHEN late_by between 45 and 90 THEN 1 ELSE 0 END AS collection_flag
+        ,CASE WHEN coalesce(p0_5_l6,0)  < 78 THEN 15 ELSE 0 END AS p0_5_score
+        ,CASE WHEN coalesce(p0_10_l6,0) < 89 THEN 15 ELSE 0 END AS p0_10_score
+        ,CASE WHEN coalesce(p0_30_l6,0) < 97 THEN 15 ELSE 0 END AS p0_30_score
+        ,CASE 
+            WHEN Total_inst_GMV_Delivered < 100000 THEN 1
+            WHEN Total_inst_GMV_Delivered < 200000 THEN 2
+            ELSE 3
+         END AS gmv_tier
+        ,CASE 
+            WHEN Total_inst_GMV_Delivered < 100000 THEN 10
+            WHEN Total_inst_GMV_Delivered < 200000 THEN 20   
+            ELSE 30  
+         END AS gmv_score
+        ,CASE 
+            WHEN avg_collection_days_l6a < 5  THEN 1
+            WHEN avg_collection_days_l6a < 10 THEN 2
+            WHEN avg_collection_days_l6a < 20 THEN 3
+            ELSE 4
+         END AS collection_tier
+        ,CASE 
+            WHEN avg_collection_days_l6a <5  THEN 0
+            WHEN avg_collection_days_l6a <10 THEN 8
+            WHEN avg_collection_days_l6a <20 THEN 18.75 
+            ELSE 25.00
+         END AS collection_score
+
+FROM(
+select
+    distinct r.id as retailer_id 
+    ,r.installments_limit as current_limit
+    ,sales_flag
+    ,city
+    ,installment_flag
+    ,rb.sales_area
+    ,CASE WHEN re.retailer_id is not null then 'reopened'
+          WHEN rsm.status_last = 'New Last' then 'New'
+    else rsm.status  end as retailer_status
+    ,CASE WHEN c.retailer_id is not null then 'Sales' else 'not sales' end as aq_channel
+    ,td.total_debts
+    ,td.total_Active_Late_Debts
+    ,td.late_by
+    ,Total_GMV_Delivered
+    ,Total_inst_GMV_Delivered
+    ,inst_share
+    ,p0_5
+    ,p0_5_l6
+    ,p0_10
+    ,p0_10_l6
+    ,p0_30
+    ,p0_30_l6
+    ,avg_collection_days
+    ,avg_collection_days_l6a
+    -- ,avg_collection_days_l6
+    
+from retailer_status_monthly rsm
+-- JOIN scope s on rsm.retailer_id = s.retailer_id
+join retailers r on r.id = rsm.retailer_id and retailer_type != 20 and is_test = false  
+LEFT JOIN arrears a on a.retailer_id = r.id
+LEFT JOIN reopened re on re.retailer_id = r.id
+LEFT JOIN share_rate sr on sr.retailer_id = r.id
+LEFT JOIN final_retailer_branches rb on rb.retailer_id = r.id 
+LEFT JOIN channel c on c.retailer_id = r.id
+LEFT JOIN collection_days cd on cd.retailer_id = r.id
+LEFT JOIN debts td on r.id = td.retailer_id
+)a
+)b
+)a 
+)a
+WHERE sales_flag = 1 
+ORDER BY final_score DESC 
